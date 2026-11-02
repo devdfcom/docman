@@ -1,6 +1,7 @@
 package devdf.plugins.docman.methods
 
 import android.util.Size
+import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import devdf.plugins.docman.DocManPlugin
 import devdf.plugins.docman.definitions.ActionMethodBase
@@ -22,6 +23,7 @@ import devdf.plugins.docman.extensions.toDocumentFile
 import devdf.plugins.docman.extensions.toMapResult
 import devdf.plugins.docman.extensions.toUri
 import devdf.plugins.docman.extensions.writeContent
+import devdf.plugins.docman.extensions.writeFile
 import devdf.plugins.docman.utils.BitmapCompressFormat
 import devdf.plugins.docman.utils.DocManFiles
 import devdf.plugins.docman.utils.DocManMimeType
@@ -60,6 +62,7 @@ class DocumentFileAction(
             "read" -> readDocument()
             "createDirectory" -> createDirectory()
             "createFile" -> createFile()
+            "write" -> writeFile()
             "list" -> listDocuments()
             "find" -> findFile()
             "cache" -> cacheDocument()
@@ -68,7 +71,11 @@ class DocumentFileAction(
             "thumbnail" -> getThumbnail()
             "thumbnailFile" -> getThumbnail(true)
             "delete" -> CoroutineScope(Dispatchers.IO).launch {
-                success(doc.deleteDocument(plugin.context))
+                try {
+                    success(doc.deleteDocument(plugin.context))
+                } catch (e: Exception) {
+                    onError(e.message)
+                }
             }
 //            "rename" -> renameTo()
             else -> onError("Action $action is not supported")
@@ -115,32 +122,71 @@ class DocumentFileAction(
     }
 
     private fun createFile() {
-        val (baseName, extension) = call.argument<String>("name")?.split(".")?.let { list ->
-            (list.firstOrNull()?.takeIf { it.isNotEmpty() }?.asFileName()
-                ?: DocManFiles.genFileName()) to list.getOrNull(1)
-        } ?: (DocManFiles.genFileName() to null)
+        val fileNameArgument = call.argument<String>("name")?.trim()
+        val (displayName, extension) = resolveFileName(fileNameArgument) ?: return
 
-        //1. Return error if extension is not provided
-        if (extension.isNullOrEmpty()) return onError("Extension is required in file name")
-        //2. Detect the mime type
-        //TODO: what if user wants to use custom extension or mime type? Example: '.bck' -> 'application/backup'
-        val mimeType = DocManMimeType.fromExtension(extension)
-            ?: return onError("Cannot detect mime type for extension $extension")
-        //3. Get the content
+        //1. Detect the mime type, use default if not detected
+        val mimeType = DocManMimeType.fromExtension(extension.lowercase())
+            ?: "application/octet-stream"
+        //2. Get the content
         val content = call.argument<ByteArray>("content") ?: return onError("Content is required")
-        //4. Check if directory is not app directory and can't create file
+        //3. Check if directory is not app directory and can't create file
         if (!doc.isAppDir(plugin.context) && !doc.canCreate(plugin.context)) {
             return onError("Cannot create file in this directory")
         }
 
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                //5. Create the file
-                val resultDoc = doc.createFile(mimeType, baseName)
-                //6. Write the content
+                //4. Create the file
+                val resultDoc = doc.createFile(mimeType, displayName)
+                //5. Write the content
                 resultDoc?.writeContent(content, plugin.context)
-                //7. Return the result
+                //6. Return the result
                 success(resultDoc?.toMapResult(plugin.context))
+            } catch (e: Exception) {
+                onError(e.message)
+            }
+        }
+    }
+
+    private fun resolveFileName(name: String?): Pair<String, String>? {
+        val rawName = name?.takeIf { it.isNotEmpty() }
+            ?: run {
+                onError("Invalid or empty file name")
+                return null
+            }
+
+        val sanitizedName = if (doc.isAppDir(plugin.context)) rawName.asFileName() else rawName
+        val lastDotIndex = sanitizedName.lastIndexOf('.')
+
+        // Allow files without extensions
+        val extension = if (lastDotIndex > 0 && lastDotIndex != sanitizedName.lastIndex) {
+            sanitizedName.substring(lastDotIndex + 1)
+        } else {
+            "" // No extension
+        }
+        
+        val baseName = if (lastDotIndex > 0) {
+            sanitizedName.substring(0, lastDotIndex)
+        } else {
+            sanitizedName
+        }.takeIf { it.isNotEmpty() } ?: DocManFiles.genFileName()
+
+        val displayName = if (extension.isNotEmpty()) "$baseName.$extension" else baseName
+        return displayName to extension
+    }
+
+    private fun writeFile() {
+        if (!doc.isFile) return onError("Document is not a file")
+        if (!doc.exists()) return onError("Document does not exist")
+        if (!doc.canWrite()) return onError("Document is not writable")
+
+        val content = call.argument<ByteArray>("content") ?: return onError("Content is required")
+
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                doc.writeFile(content, plugin.context)
+                success(doc.toMapResult(plugin.context))
             } catch (e: Exception) {
                 onError(e.message)
             }
@@ -202,9 +248,10 @@ class DocumentFileAction(
     private fun copyTo() {
         //1. Validate the source document & destination directory
         val destDoc = validateCopyMove() ?: return
-        //2. Check new name
-        val name = call.argument<String>("name")?.substringBefore(".")?.asFileName()
-            ?: doc.getBaseName()
+        //2. Check new name - preserve full filename with extension
+        val name = call.argument<String>("name")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            if (destDoc.isAppDir(plugin.context)) it.asFileName() else it
+        }
         //3. Copy document to destination directory
         CoroutineScope(Dispatchers.IO).launch {
             try {
@@ -219,9 +266,10 @@ class DocumentFileAction(
     private fun moveTo() {
         //1. Validate the source document & destination directory
         val destDoc = validateCopyMove() ?: return
-        //2. Check new name
-        val name = call.argument<String>("name")?.substringBefore(".")?.asFileName()
-            ?: doc.getBaseName()
+        //2. Check new name - preserve full filename with extension
+        val name = call.argument<String>("name")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            if (destDoc.isAppDir(plugin.context)) it.asFileName() else it
+        }
         //3. Move document to destination directory
         CoroutineScope(Dispatchers.IO).launch {
             try {

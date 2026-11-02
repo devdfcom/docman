@@ -36,7 +36,9 @@ import java.io.FileNotFoundException
 fun DocumentFile.toMapResult(context: Context): Map<String, Any?>? {
     return when {
         isDirectory || isFile -> mapOf(
-            "name" to name,
+            "name" to getComputedName(context),
+            "displayName" to name,
+            "fileName" to getComputedName(context),
             "type" to when {
                 isDirectory -> "directory"
                 else -> type
@@ -277,6 +279,33 @@ fun DocumentFile.getFileExtension(context: Context): String {
 fun DocumentFile.nameContains(str: String): Boolean =
     name?.contains(str, ignoreCase = true) ?: str.isEmpty()
 
+/** Get the computed name of the [DocumentFile] that preserves file extensions
+ *
+ * This method addresses the issue where some SAF providers (like Termux) strip file extensions
+ * from the display name. It computes a proper filename that includes the extension when needed.
+ *
+ * @param context The context of the application
+ * @return The computed name with extension preserved when possible
+ */
+fun DocumentFile.getComputedName(context: Context): String {
+    val displayName = name ?: return "unknown"
+    
+    // If it's a directory, return the display name as-is
+    if (isDirectory) return displayName
+    
+    // If the display name already has an extension, return it as-is
+    if (displayName.contains('.')) return displayName
+    
+    // For files without extension in display name, try to compute the extension from MIME type
+    val extension = getFileExtension(context)
+
+    return if (extension.isNotEmpty()) {
+        "$displayName.$extension"
+    } else {
+        displayName
+    }
+}
+
 /** Get the name of the [DocumentFile] as a file name
  *
  * @return The name of the [DocumentFile] as a file name,
@@ -372,6 +401,33 @@ suspend fun DocumentFile.writeContent(
     content: ByteArray,
     context: Context
 ) = DocManFiles.writeContentToDocumentFile(this, content, context)
+
+/** Overwrite an existing file represented by this [DocumentFile].
+ *
+ *  Must be called from a coroutine.
+ *
+ * @param content The content to write into the file
+ * @param context The context of the application
+ * @return The same [DocumentFile] instance after the write operation completes
+ * @throws IllegalStateException if the document is not an existing file
+ * or if it cannot be written to
+ *
+ * @see writeContent
+ */
+suspend fun DocumentFile.writeFile(
+    content: ByteArray,
+    context: Context
+): DocumentFile {
+    if (!isFile || !exists()) {
+        throw IllegalStateException("DocumentFile does not reference an existing file.")
+    }
+    if (!canWrite() && !isWritable(context)) {
+        throw IllegalStateException("DocumentFile is not writable.")
+    }
+
+    writeContent(content, context)
+    return this
+}
 
 /** Copy the file [DocumentFile] to directory [DocumentFile].
  *
